@@ -1,0 +1,955 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:speech_to_text/speech_to_text.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'screens/add_medicine_screen.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'dart:convert';
+import 'package:http/http.dart' as http;
+import 'service/notification_service.dart';
+
+const String serverUrl = 'https://ornamented-jeramy-achromatically.ngrok-free.app';
+const String userId = 'user_001';
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await NotificationService.initialize();
+
+  runApp(MaterialApp(
+    home: const PlantCareApp(),
+    debugShowCheckedModeBanner: false,
+    theme: ThemeData(
+      textTheme: const TextTheme(
+        displayLarge: TextStyle(fontSize: 36, fontWeight: FontWeight.bold),
+        displayMedium: TextStyle(fontSize: 32, fontWeight: FontWeight.bold),
+        displaySmall: TextStyle(fontSize: 28, fontWeight: FontWeight.bold),
+        headlineMedium: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
+        headlineSmall: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+        titleLarge: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+        bodyLarge: TextStyle(fontSize: 18),
+        bodyMedium: TextStyle(fontSize: 16),
+        labelLarge: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+      ),
+      elevatedButtonTheme: ElevatedButtonThemeData(
+        style: ElevatedButton.styleFrom(
+          textStyle: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+          padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 24),
+        ),
+      ),
+      appBarTheme: const AppBarTheme(
+        titleTextStyle: TextStyle(
+          fontSize: 22,
+          fontWeight: FontWeight.bold,
+          color: Colors.white,
+        ),
+      ),
+    ),
+  ));
+}
+
+// 전역 약 리스트
+class GlobalMedicineList {
+  static List<Medicine> medicines = [];
+  static List<String> history = [];
+
+  static int plantLevel = 1;
+  static int todayMedicine = 0;
+  static int totalMedicine = 0;
+
+  static Future<void> save() async {
+    final prefs = await SharedPreferences.getInstance();
+    final jsonList = medicines.map((m) => {
+      'name': m.name,
+      'hour': m.alarmTime.hour,
+      'minute': m.alarmTime.minute,
+      'beaconId': m.beaconId,
+      'isTaken': m.isTaken,
+      'selectedDays': m.selectedDays,
+    }).toList();
+
+    await prefs.setString('medicines', jsonEncode(jsonList));
+    await prefs.setStringList('medicine_history', history);
+    await prefs.setInt('plantLevel', plantLevel);
+    await prefs.setInt('todayMedicine', todayMedicine);
+    await prefs.setInt('totalMedicine', totalMedicine);
+  }
+
+  static Future<void> load() async {
+    final prefs = await SharedPreferences.getInstance();
+    final jsonStr = prefs.getString('medicines');
+
+    if (jsonStr != null) {
+      final List<dynamic> jsonList = jsonDecode(jsonStr);
+      medicines = jsonList.map((json) => Medicine(
+        name: json['name'],
+        alarmTime: TimeOfDay(
+          hour: json['hour'],
+          minute: json['minute'],
+        ),
+        beaconId: json['beaconId'] ?? '',
+        selectedDays: json['selectedDays'] != null
+            ? List<int>.from(json['selectedDays'])
+            : [0, 1, 2, 3, 4, 5, 6],
+        isTaken: json['isTaken'] ?? false,
+      )).toList();
+    }
+
+    history = prefs.getStringList('medicine_history') ?? [];
+    plantLevel = prefs.getInt('plantLevel') ?? 1;
+    todayMedicine = prefs.getInt('todayMedicine') ?? 0;
+    totalMedicine = prefs.getInt('totalMedicine') ?? 0;
+  }
+}
+
+class MedicationManager extends ChangeNotifier {
+  final List<Medicine> _medicines = [];
+
+  List<Medicine> get medicines => _medicines;
+
+  void addMedicine(Medicine med) {
+    _medicines.add(med);
+    notifyListeners();
+  }
+
+  void removeMedicine(String name) {
+    _medicines.removeWhere((m) => m.name == name);
+    notifyListeners();
+  }
+
+  void toggleTaken(String name) {
+    final med = _medicines.firstWhere((m) => m.name == name);
+    med.isTaken = !med.isTaken;
+    notifyListeners();
+  }
+}
+
+class Medicine {
+  final String name;
+  final TimeOfDay alarmTime;
+  final List<int> selectedDays;
+  final String beaconId;
+  bool isTaken;
+
+  Medicine({
+    required this.name,
+    required this.alarmTime,
+    this.selectedDays = const [0, 1, 2, 3, 4, 5, 6],
+    this.beaconId = "",
+    this.isTaken = false,
+  });
+}
+
+class PlantCareApp extends StatefulWidget {
+  const PlantCareApp({super.key});
+
+  @override
+  State<PlantCareApp> createState() => _PlantCareAppState();
+}
+
+class _PlantCareAppState extends State<PlantCareApp> {
+  int _currentIndex = 0;
+
+  final List<Widget> _screens = [
+    const HomeScreen(),
+    const ChatScreen(),
+    const HistoryScreen(),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: _screens[_currentIndex],
+      bottomNavigationBar: BottomNavigationBar(
+        currentIndex: _currentIndex,
+        onTap: (index) {
+          setState(() {
+            _currentIndex = index;
+          });
+        },
+        selectedItemColor: Colors.green,
+        items: const [
+          BottomNavigationBarItem(icon: Icon(Icons.eco), label: '내 식물'),
+          BottomNavigationBarItem(icon: Icon(Icons.chat_bubble), label: '대화하기'),
+          BottomNavigationBarItem(icon: Icon(Icons.history), label: '복약 기록'),
+        ],
+      ),
+    );
+  }
+}
+
+// ── 홈 화면 ──────────────────────────────────────────────────────────────────
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({super.key});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+
+  @override
+  void initState() {
+    super.initState();
+    _loadMedicines();
+    _cleanupOldRecords();
+  }
+
+  Future<void> _loadMedicines() async {
+    await GlobalMedicineList.load();
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _cleanupOldRecords() async {
+    await GlobalMedicineList.load();
+    final registeredMedicines = GlobalMedicineList.medicines.map((med) => med.name).toSet();
+    final initialCount = GlobalMedicineList.history.length;
+
+    GlobalMedicineList.history.removeWhere((record) {
+      final parts = record.split('|');
+      return !registeredMedicines.contains(parts[0]);
+    });
+
+    if (initialCount != GlobalMedicineList.history.length) {
+      await GlobalMedicineList.save();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final plantLevel = GlobalMedicineList.plantLevel;
+    final totalMedicine = GlobalMedicineList.totalMedicine;
+
+    return Scaffold(
+      backgroundColor: Colors.green.shade50,
+      appBar: AppBar(
+        title: const Text('하루약속'),
+        backgroundColor: Colors.green,
+        elevation: 0,
+      ),
+      body: SingleChildScrollView(
+        child: Column(
+          children: [
+            // 화분 카드
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.all(20),
+              padding: const EdgeInsets.all(20),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(20),
+                boxShadow: [
+                  BoxShadow(color: Colors.grey.shade300, blurRadius: 10, offset: const Offset(0, 5)),
+                ],
+              ),
+              child: Column(
+                children: [
+                  const Text('🌱 나의 건강나무'),
+                  const SizedBox(height: 20),
+                  Text(_getPlantEmoji(plantLevel), style: const TextStyle(fontSize: 120)),
+                  const SizedBox(height: 10),
+                  Text('레벨 $plantLevel'),
+                  const SizedBox(height: 20),
+                  LinearProgressIndicator(
+                    value: (totalMedicine % 10) / 10,
+                    backgroundColor: Colors.grey.shade200,
+                    color: Colors.green,
+                    minHeight: 10,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  const SizedBox(height: 10),
+                  Text('다음 레벨까지 ${10 - (totalMedicine % 10)}번 남았어요!'),
+                ],
+              ),
+            ),
+
+            // 등록된 약 목록
+            if (GlobalMedicineList.medicines.isNotEmpty)
+              Container(
+                margin: const EdgeInsets.symmetric(horizontal: 20),
+                padding: const EdgeInsets.all(20),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(20),
+                  boxShadow: [
+                    BoxShadow(color: Colors.grey.shade300, blurRadius: 10, offset: const Offset(0, 5)),
+                  ],
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(Icons.medication, color: Colors.green.shade700),
+                        const SizedBox(width: 10),
+                        const Text('등록된 약'),
+                      ],
+                    ),
+                    const SizedBox(height: 15),
+                    ...GlobalMedicineList.medicines.map((med) => Container(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: Colors.green.shade50,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.medication, color: Colors.green),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(med.name),
+                                const SizedBox(height: 4),
+                                Text(
+                                  '${med.alarmTime.hour.toString().padLeft(2, '0')}:${med.alarmTime.minute.toString().padLeft(2, '0')}',
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.delete, color: Colors.red),
+                            onPressed: () async {
+                              final confirm = await showDialog<bool>(
+                                context: context,
+                                builder: (context) => AlertDialog(
+                                  title: const Text('약 삭제'),
+                                  content: Text('${med.name}을(를) 삭제하시겠습니까?\n복약 기록도 함께 삭제됩니다.'),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () => Navigator.pop(context, false),
+                                      child: const Text('취소'),
+                                    ),
+                                    TextButton(
+                                      onPressed: () => Navigator.pop(context, true),
+                                      style: TextButton.styleFrom(foregroundColor: Colors.red),
+                                      child: const Text('삭제'),
+                                    ),
+                                  ],
+                                ),
+                              );
+
+                              if (confirm == true) {
+                                GlobalMedicineList.history.removeWhere((record) {
+                                  final parts = record.split('|');
+                                  return parts[0] == med.name;
+                                });
+                                await NotificationService.cancelAlarm(
+                                  med.name.hashCode.abs().remainder(10000),
+                                );
+                                setState(() {
+                                  GlobalMedicineList.medicines.remove(med);
+                                });
+                                await GlobalMedicineList.save();
+                                if (mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text('${med.name} 삭제 완료!'),
+                                      backgroundColor: Colors.red,
+                                    ),
+                                  );
+                                }
+                              }
+                            },
+                          ),
+                        ],
+                      ),
+                    )),
+                  ],
+                ),
+              ),
+
+            const SizedBox(height: 20),
+
+            // 약 등록 버튼
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: ElevatedButton(
+                onPressed: () async {
+                  HapticFeedback.mediumImpact();
+                  final result = await Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (context) => const AddMedicineScreen()),
+                  );
+
+                  if (result != null) {
+                    if (result is List<Medicine>) {
+                      for (var medicine in result) {
+                        setState(() {
+                          GlobalMedicineList.medicines.add(medicine);
+                        });
+                        try {
+                          await NotificationService.scheduleMedicineAlarm(
+                            id: medicine.name.hashCode.abs().remainder(10000),
+                            medicineName: medicine.name,
+                            time: medicine.alarmTime,
+                            selectedDays: medicine.selectedDays,
+                          );
+                        } catch (e) {
+                          debugPrint('❌ 알람 예약 실패: $e');
+                        }
+                      }
+                      await GlobalMedicineList.save();
+                      if (mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text('✅ ${result.length}개 약이 등록되었습니다!'),
+                            backgroundColor: Colors.green,
+                          ),
+                        );
+                      }
+                    } else if (result is Medicine) {
+                      setState(() {
+                        GlobalMedicineList.medicines.add(result);
+                      });
+                      await GlobalMedicineList.save();
+                      try {
+                        await NotificationService.scheduleMedicineAlarm(
+                          id: result.name.hashCode.abs().remainder(10000),
+                          medicineName: result.name,
+                          time: result.alarmTime,
+                          selectedDays: result.selectedDays,
+                        );
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text('✅ ${result.name} 알람이 설정되었습니다!'),
+                              backgroundColor: Colors.green,
+                            ),
+                          );
+                        }
+                      } catch (e) {
+                        debugPrint('❌ 알람 예약 실패: $e');
+                      }
+                    }
+                  }
+                },
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: Colors.blue,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
+                ),
+                child: const Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(Icons.add, size: 24),
+                    SizedBox(width: 10),
+                    Text('새 약 등록하기'),
+                  ],
+                ),
+              ),
+            ),
+
+            const SizedBox(height: 12),
+
+            // 약 먹었어요 버튼
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: ElevatedButton(
+                onPressed: () {
+                  HapticFeedback.mediumImpact();
+                  _showMedicineDialog(context);
+                },
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: Colors.green,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
+                ),
+                child: const Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(Icons.add_circle, size: 24),
+                    SizedBox(width: 10),
+                    Text('약 먹었어요!'),
+                  ],
+                ),
+              ),
+            ),
+
+            const SizedBox(height: 30),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _getPlantEmoji(int level) {
+    switch (level) {
+      case 1: return '🌱';
+      case 2: return '🌿';
+      case 3: return '🪴';
+      case 4: return '🌳';
+      case 5: return '🌲';
+      default: return '🌱';
+    }
+  }
+
+  void _showMedicineDialog(BuildContext context) {
+    List<String> selectedMedicineNames = [];
+
+    showDialog(
+      context: context,
+      builder: (context) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            return AlertDialog(
+              title: const Text('어떤 약을 드셨나요? (중복 선택 가능)'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (GlobalMedicineList.medicines.isEmpty)
+                    const Text('등록된 약이 없습니다.\n먼저 약을 등록해주세요.')
+                  else
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: GlobalMedicineList.medicines.map((med) {
+                        final isSelected = selectedMedicineNames.contains(med.name);
+                        return FilterChip(
+                          label: Text(med.name),
+                          selected: isSelected,
+                          selectedColor: Colors.green.shade200,
+                          checkmarkColor: Colors.green.shade900,
+                          onSelected: (selected) {
+                            setDialogState(() {
+                              if (selected) {
+                                selectedMedicineNames.add(med.name);
+                              } else {
+                                selectedMedicineNames.remove(med.name);
+                              }
+                            });
+                          },
+                        );
+                      }).toList(),
+                    ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('취소'),
+                ),
+                ElevatedButton(
+                  onPressed: selectedMedicineNames.isEmpty
+                      ? null
+                      : () async {
+                          setState(() {
+                            final count = selectedMedicineNames.length;
+                            GlobalMedicineList.todayMedicine += count;
+                            GlobalMedicineList.totalMedicine += count;
+                            final timestamp = DateTime.now().toString();
+                            for (final name in selectedMedicineNames) {
+                              GlobalMedicineList.history.insert(0, '$name|$timestamp');
+                            }
+                            GlobalMedicineList.plantLevel =
+                                (GlobalMedicineList.totalMedicine ~/ 10) + 1;
+                            if (GlobalMedicineList.plantLevel > 5) {
+                              GlobalMedicineList.plantLevel = 5;
+                            }
+                          });
+                          await GlobalMedicineList.save();
+                          if (context.mounted) Navigator.pop(context);
+                          _showGrowthAnimation();
+                        },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.green,
+                    disabledBackgroundColor: Colors.grey.shade300,
+                  ),
+                  child: Text('${selectedMedicineNames.length}개 기록하기'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _showGrowthAnimation() {
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        content: const Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('🎉', style: TextStyle(fontSize: 60)),
+            SizedBox(height: 20),
+            Text('식물이 쑥쑥 자라고 있어요!'),
+            SizedBox(height: 10),
+            Text('건강 관리 잘하고 계세요!'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('확인'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ── 대화하기 화면 ─────────────────────────────────────────────────────────────
+class ChatScreen extends StatefulWidget {
+  const ChatScreen({super.key});
+
+  @override
+  State<ChatScreen> createState() => _ChatScreenState();
+}
+
+class _ChatScreenState extends State<ChatScreen> with SingleTickerProviderStateMixin {
+  final SpeechToText _speechToText = SpeechToText();
+  bool _speechEnabled = false;
+  String _wordsSpoken = "마이크 버튼을 눌러 말씀해주세요";
+  final List<ChatMessage> _messages = [];
+  bool _isRecording = false;
+  bool _isLoading = false;
+  late AnimationController _animationController;
+
+  @override
+  void initState() {
+    super.initState();
+    _initSpeech();
+    _animationController = AnimationController(
+      duration: const Duration(milliseconds: 1000),
+      vsync: this,
+    )..repeat(reverse: true);
+
+    _messages.add(ChatMessage(
+      text: "안녕하세요! 저는 새싹이예요 🌱 오늘 기분은 어떠세요?",
+      isUser: false,
+      time: DateTime.now(),
+    ));
+  }
+
+  void _initSpeech() async {
+    final status = await Permission.microphone.request();
+    if (status.isGranted) {
+      _speechEnabled = await _speechToText.initialize(
+        onError: (error) => debugPrint('음성 인식 오류: $error'),
+        onStatus: (status) => debugPrint('음성 인식 상태: $status'),
+      );
+      if (mounted) setState(() {});
+    }
+  }
+
+  void _toggleRecording() async {
+    if (!_speechEnabled) return;
+
+    if (_isRecording) {
+      HapticFeedback.lightImpact();
+      await _speechToText.stop();
+      setState(() => _isRecording = false);
+      if (_wordsSpoken.isNotEmpty && _wordsSpoken != "마이크 버튼을 눌러 말씀해주세요") {
+        await _sendMessage(_wordsSpoken);
+      }
+    } else {
+      HapticFeedback.heavyImpact();
+      setState(() {
+        _isRecording = true;
+        _wordsSpoken = "";
+      });
+      await _speechToText.listen(
+        onResult: (result) {
+          setState(() => _wordsSpoken = result.recognizedWords);
+        },
+        localeId: "ko_KR",
+        listenMode: ListenMode.confirmation,
+      );
+    }
+  }
+
+  Future<void> _sendMessage(String text) async {
+    setState(() {
+      _messages.add(ChatMessage(text: text, isUser: true, time: DateTime.now()));
+      _isLoading = true;
+      _wordsSpoken = "마이크 버튼을 눌러 말씀해주세요";
+    });
+
+    try {
+      final response = await http.post(
+        Uri.parse('$serverUrl/chat'),
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+        body: jsonEncode({'user_id': userId, 'message': text}),
+      ).timeout(const Duration(seconds: 30));
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(utf8.decode(response.bodyBytes));
+        setState(() {
+          _messages.add(ChatMessage(text: data['reply'], isUser: false, time: DateTime.now()));
+        });
+      } else {
+        _addErrorMessage();
+      }
+    } catch (e) {
+      debugPrint('서버 에러: $e');
+      _addErrorMessage();
+    } finally {
+      setState(() => _isLoading = false);
+    }
+  }
+
+  void _addErrorMessage() {
+    setState(() {
+      _messages.add(ChatMessage(
+        text: '새싹이가 잠시 자리를 비웠어요. 서버가 켜져 있는지 확인해주세요 🌱',
+        isUser: false,
+        time: DateTime.now(),
+      ));
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.green.shade50,
+      appBar: AppBar(
+        title: const Text('🌱 새싹이와 대화하기'),
+        backgroundColor: Colors.green,
+      ),
+      body: Column(
+        children: [
+          Expanded(
+            child: ListView.builder(
+              padding: const EdgeInsets.all(16),
+              reverse: true,
+              itemCount: _messages.length + (_isLoading ? 1 : 0),
+              itemBuilder: (context, index) {
+                if (_isLoading && index == 0) return _buildLoadingBubble();
+                final msg = _messages[_messages.length - 1 - (index - (_isLoading ? 1 : 0))];
+                return _buildChatBubble(msg);
+              },
+            ),
+          ),
+          Container(
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              boxShadow: [
+                BoxShadow(color: Colors.grey.shade300, blurRadius: 10, offset: const Offset(0, -5)),
+              ],
+            ),
+            child: Column(
+              children: [
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 300),
+                  padding: const EdgeInsets.all(20),
+                  decoration: BoxDecoration(
+                    color: _isRecording ? Colors.red.shade100 : Colors.grey.shade100,
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(
+                      color: _isRecording ? Colors.red : Colors.grey.shade300,
+                      width: 3,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      _isRecording
+                          ? AnimatedBuilder(
+                              animation: _animationController,
+                              builder: (context, child) {
+                                return Icon(Icons.graphic_eq, color: Colors.red,
+                                    size: 24 + (_animationController.value * 8));
+                              },
+                            )
+                          : Icon(Icons.mic_none, color: Colors.grey.shade600, size: 24),
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(_isRecording ? "🎤 듣고 있어요..." : (_isLoading ? "새싹이가 생각 중..." : "준비 완료")),
+                            const SizedBox(height: 4),
+                            Text(
+                              _wordsSpoken.isEmpty ? "마이크 버튼을 눌러 말씀해주세요" : _wordsSpoken,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 24),
+                InkWell(
+                  onTap: _isLoading ? null : _toggleRecording,
+                  borderRadius: BorderRadius.circular(50),
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 300),
+                    width: 100,
+                    height: 100,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: LinearGradient(
+                        colors: _isLoading
+                            ? [Colors.grey.shade400, Colors.grey.shade600]
+                            : _isRecording
+                                ? [Colors.red.shade400, Colors.red.shade700]
+                                : [Colors.green.shade400, Colors.green.shade700],
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                      ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: _isRecording
+                              ? Colors.red.withOpacity(0.5)
+                              : Colors.green.withOpacity(0.5),
+                          blurRadius: 30,
+                          spreadRadius: _isRecording ? 15 : 5,
+                        ),
+                      ],
+                    ),
+                    child: Icon(
+                      _isLoading ? Icons.hourglass_empty : (_isRecording ? Icons.stop : Icons.mic),
+                      color: Colors.white,
+                      size: 50,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: _isRecording ? Colors.red.shade50 : Colors.green.shade50,
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(
+                    _isLoading
+                        ? '🌱 새싹이가 답변 중...'
+                        : (_isRecording ? '🛑 버튼을 다시 눌러 녹음 종료' : '🎤 버튼을 눌러 녹음 시작'),
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildChatBubble(ChatMessage message) {
+    return Align(
+      alignment: message.isUser ? Alignment.centerRight : Alignment.centerLeft,
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 12),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.7),
+        decoration: BoxDecoration(
+          color: message.isUser ? Colors.green : Colors.white,
+          borderRadius: BorderRadius.circular(20),
+          boxShadow: [
+            BoxShadow(color: Colors.grey.shade300, blurRadius: 5, offset: const Offset(0, 2)),
+          ],
+        ),
+        child: Text(
+          message.text,
+          style: TextStyle(color: message.isUser ? Colors.white : Colors.black87),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLoadingBubble() {
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 12),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(20),
+          boxShadow: [
+            BoxShadow(color: Colors.grey.shade300, blurRadius: 5, offset: const Offset(0, 2)),
+          ],
+        ),
+        child: const Text('새싹이가 생각 중... 🌱', style: TextStyle(fontSize: 16, color: Colors.grey)),
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _speechToText.stop();
+    _animationController.dispose();
+    super.dispose();
+  }
+}
+
+class ChatMessage {
+  final String text;
+  final bool isUser;
+  final DateTime time;
+
+  ChatMessage({required this.text, required this.isUser, required this.time});
+}
+
+// ── 복약 기록 화면 ────────────────────────────────────────────────────────────
+class HistoryScreen extends StatefulWidget {
+  const HistoryScreen({super.key});
+
+  @override
+  State<HistoryScreen> createState() => _HistoryScreenState();
+}
+
+class _HistoryScreenState extends State<HistoryScreen> {
+  @override
+  Widget build(BuildContext context) {
+    final historyData = GlobalMedicineList.history;
+
+    return Scaffold(
+      backgroundColor: Colors.green.shade50,
+      appBar: AppBar(
+        title: const Text('복약 기록'),
+        backgroundColor: Colors.green,
+      ),
+      body: historyData.isEmpty
+          ? const Center(child: Text("아직 복약 기록이 없어요. 🌱"))
+          : ListView.builder(
+              padding: const EdgeInsets.all(16),
+              itemCount: historyData.length,
+              itemBuilder: (context, index) {
+                final parts = historyData[index].split('|');
+                final name = parts[0];
+                final date = DateTime.parse(parts[1]);
+
+                return Container(
+                  margin: const EdgeInsets.only(bottom: 12),
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(15),
+                    boxShadow: [
+                      BoxShadow(color: Colors.grey.shade300, blurRadius: 5, offset: const Offset(0, 2)),
+                    ],
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(color: Colors.green.shade100, shape: BoxShape.circle),
+                        child: const Icon(Icons.medication, color: Colors.green),
+                      ),
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(name, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+                            const SizedBox(height: 4),
+                            Text('${date.year}년 ${date.month}월 ${date.day}일 ${date.hour}:${date.minute.toString().padLeft(2, '0')}'),
+                          ],
+                        ),
+                      ),
+                      const Icon(Icons.check_circle, color: Colors.green, size: 28),
+                    ],
+                  ),
+                );
+              },
+            ),
+    );
+  }
+}
